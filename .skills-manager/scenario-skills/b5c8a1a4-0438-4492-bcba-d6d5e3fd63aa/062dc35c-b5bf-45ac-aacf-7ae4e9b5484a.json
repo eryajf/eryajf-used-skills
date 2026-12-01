@@ -9,11 +9,15 @@
     "codebuddy": true,
     "codex": true,
     "command_code": true,
+    "deepseek_harness": true,
     "droid": true,
     "github_copilot": true,
+    "gitlab_duo": true,
     "grok": true,
     "hermes": true,
+    "kimi": true,
     "omp_agent": true,
-    "workbuddy": true
+    "workbuddy": true,
+    "zcode": true
   }
 }
