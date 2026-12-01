@@ -24,6 +24,7 @@ intra-crate paths (without `crate::`) are not resolved.
 Usage: python3 rustimports.py <crate_dir> [-o graph.json] [--direction TB|LR]
                                            [--group] [--no-reduce]
 """
+
 import argparse
 import json
 import os
@@ -32,13 +33,67 @@ import subprocess
 import sys
 
 USE = re.compile(r"\buse\s+([^;]+);")
+RAW = re.compile(r'r(#*)"')
+
+
+def strip_comments(src):
+    """Drop ``//`` and ``/* */`` comments and empty string and char literals.
+
+    A ``;`` in a comment inside a brace group, like ``b, // the parser; see
+    docs``, ended USE there so the whole group was lost, and a commented-out
+    ``// use crate::old;``, one inside ``/* */`` or one in a string was read
+    as a real use. A ``use`` path never holds a literal, so each literal
+    becomes ``""`` and its ``//``, ``;`` or ``use`` is not seen. ``/* */``
+    nests as in Rust, ``"..."`` may span lines, a raw string (``r"..."``,
+    ``r#"..."#``, ``br"..."``) ends only at its own closing quote, and a
+    lifetime like ``'a`` is not a char literal.
+    """
+    out, i, n = [], 0, len(src)
+    while i < n:
+        c = src[i]
+        raw = RAW.match(src, i) if c == "r" else None
+        if raw:
+            end = src.find('"' + raw.group(1), raw.end())
+            i = n if end < 0 else end + 1 + len(raw.group(1))
+            out.append('""')
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            i = min(j + 1, n)
+            out.append('""')
+        elif c == "'" and src.startswith("\\", i + 1):  # '\n', '\'', '\u{..}'
+            end = src.find("'", i + 3)
+            i = n if end < 0 else end + 1
+            out.append('""')
+        elif c == "'" and src.startswith("'", i + 2):  # 'x', '"'
+            i += 3
+            out.append('""')
+        elif src.startswith("//", i):
+            end = src.find("\n", i)
+            i = n if end < 0 else end
+        elif src.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if src.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif src.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
 
 
 def crate_name(root):
     cargo = os.path.join(root, "Cargo.toml")
     if os.path.exists(cargo):
-        m = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"',
-                      open(cargo, encoding="utf-8", errors="ignore").read())
+        # pi-lens-ignore: ast-grep:unchecked-throwing-call-python
+        with open(cargo, encoding="utf-8", errors="ignore") as f:
+            m = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', f.read())
         if m:
             return m.group(1)
     return "crate"
@@ -47,7 +102,9 @@ def crate_name(root):
 def discover(root):
     """Map module path (tuple of segments; () is the crate root) -> file path."""
     root = os.path.abspath(root)
-    src = os.path.join(root, "src") if os.path.isdir(os.path.join(root, "src")) else root
+    src = (
+        os.path.join(root, "src") if os.path.isdir(os.path.join(root, "src")) else root
+    )
     modules = {}
     for dirpath, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if d != "target" and not d.startswith(".")]
@@ -58,7 +115,7 @@ def discover(root):
             if parts[-1] == "mod":
                 parts = parts[:-1]
             if len(parts) == 1 and parts[0] in ("main", "lib"):
-                parts = []                                   # crate root
+                parts = []  # crate root
             modules[tuple(parts)] = os.path.join(dirpath, fn)
     return modules, src
 
@@ -96,15 +153,15 @@ def base_segments(prefix, current):
             n += 1
             segs = segs[1:]
         if n > len(current):
-            return None                                      # climbs above the crate root
+            return None  # climbs above the crate root
         return list(current)[: len(current) - n] + segs
-    return None                                              # std / external crate
+    return None  # std / external crate
 
 
 def resolve(parts, modules, current):
     """Longest known module prefix of `parts` (a tuple), or None."""
     if not parts:
-        return () if () in modules and () != tuple(current) else None
+        return () if () in modules and tuple(current) != () else None
     p = list(parts)
     while p:
         if tuple(p) in modules and tuple(p) != tuple(current):
@@ -117,13 +174,14 @@ def edges_of(current, path, modules):
     """Intra-crate module paths used by the module at `current`."""
     found = set()
     try:
-        src = open(path, encoding="utf-8", errors="ignore").read()
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            src = strip_comments(f.read())
     except OSError:
         return found
     for stmt in USE.findall(src):
         if "{" in stmt:
             prefix = stmt[: stmt.index("{")]
-            inner = stmt[stmt.index("{") + 1: stmt.rindex("}")] if "}" in stmt else ""
+            inner = stmt[stmt.index("{") + 1 : stmt.rindex("}")] if "}" in stmt else ""
             leaves = split_top(inner)
         else:
             prefix, leaves = stmt, [None]
@@ -147,41 +205,60 @@ def transitive_reduce(nodes, edges):
     idx = {n: i for i, n in enumerate(nodes)}
     dot = "digraph{" + "".join(f"{idx[s]}->{idx[t]};" for s, t in edges) + "}"
     try:
-        out = subprocess.run(["tred"], input=dot, capture_output=True,
-                             text=True, check=True).stdout
+        out = subprocess.run(
+            ["tred"], input=dot, capture_output=True, text=True, check=True
+        ).stdout
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         sys.stderr.write(f"warning: tred unavailable, keeping all edges ({exc})\n")
         return edges
     rev = {i: n for n, i in idx.items()}
-    return [(rev[int(a)], rev[int(b)]) for a, b in re.findall(r"(\d+)\s*->\s*(\d+)", out)]
+    # pi-lens-ignore: ast-grep:unchecked-throwing-call-python
+    return [
+        (rev[int(a)], rev[int(b)]) for a, b in re.findall(r"(\d+)\s*->\s*(\d+)", out)
+    ]
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Rust module-use graph -> autolayout graph JSON.")
+    ap = argparse.ArgumentParser(
+        description="Rust module-use graph -> autolayout graph JSON."
+    )
     ap.add_argument("crate", help="crate directory (contains Cargo.toml and/or src/)")
     ap.add_argument("-o", "--output", help="output JSON path (default: stdout)")
     ap.add_argument("--direction", default="TB", choices=["TB", "LR"])
-    ap.add_argument("--group", action="store_true",
-                    help="box modules by their parent module path (nested)")
-    ap.add_argument("--no-reduce", action="store_true",
-                    help="keep every edge (skip transitive reduction)")
+    ap.add_argument(
+        "--group",
+        action="store_true",
+        help="box modules by their parent module path (nested)",
+    )
+    ap.add_argument(
+        "--no-reduce",
+        action="store_true",
+        help="keep every edge (skip transitive reduction)",
+    )
     args = ap.parse_args()
 
-    modules, _ = discover(args.crate)
+    modules, src = discover(args.crate)
     if not modules:
         sys.exit(f"error: no .rs modules found under {args.crate}")
     name = crate_name(args.crate)
     mid = lambda parts: name if not parts else "::".join(parts)
-    edges = sorted({(mid(m), mid(t)) for m, path in modules.items()
-                    for t in edges_of(m, path, modules)})
+    edges = sorted(
+        {
+            (mid(m), mid(t))
+            for m, path in modules.items()
+            for t in edges_of(m, path, modules)
+        }
+    )
     raw = len(edges)
     if not args.no_reduce:
         edges = transitive_reduce([mid(m) for m in modules], edges)
 
     def node(parts):
         d = {"id": mid(parts), "label": name if not parts else parts[-1]}
+        if parts:
+            d["provenance"] = {"path": os.path.relpath(modules[parts], src)}
         if args.group and len(parts) > 1:
-            d["group"] = "/".join(parts[:-1])                # parent module path -> nested boxes
+            d["group"] = "/".join(parts[:-1])  # parent module path -> nested boxes
         return d
 
     graph = {
@@ -191,7 +268,9 @@ def main():
     }
     text = json.dumps(graph, indent=2)
     if args.output:
-        open(args.output, "w", encoding="utf-8").write(text)
+        # pi-lens-ignore: ast-grep:unchecked-throwing-call-python
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(text)
         sys.stderr.write(f"wrote {args.output}\n")
     else:
         sys.stdout.write(text)
